@@ -13,7 +13,7 @@ and let you hold chosen qubes to a list of names:
 - **Containment**: a qube on the list may only use its names, and may only
   connect to addresses `sys-dns` returned to it for them.
 
-The design, step by step and by hand, is in the accompanying post. These
+The design, step by step and by hand, is in docs/dns-howto.md. These
 states do the same, with the parts the post only describes (the
 containment feed, `netsvc.Allow`, the map pusher, the blocklist checker).
 
