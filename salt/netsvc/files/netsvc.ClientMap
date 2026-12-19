@@ -1,0 +1,10 @@
+#!/bin/sh
+# qrexec service in sys-dns and sys-fw: receive the ip -> qube map from dom0
+# (netsvc-clientmap-pusher) and install it as /run/netsvc/clientmap. Then
+# run /rw/config/netsvc/on-clientmap if the qube has one (sys-fw does).
+# Calls from dom0 need no policy; no qube may call it.
+set -eu
+mkdir -p /run/netsvc
+cat > /run/netsvc/clientmap.new
+mv /run/netsvc/clientmap.new /run/netsvc/clientmap
+if [ -x /rw/config/netsvc/on-clientmap ]; then /rw/config/netsvc/on-clientmap; fi

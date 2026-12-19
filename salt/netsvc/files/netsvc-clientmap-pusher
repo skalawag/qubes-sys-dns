@@ -1,0 +1,78 @@
+#!/usr/bin/python3
+"""dom0: push the ip -> qube map to sys-dns and sys-fw whenever it may change.
+
+The map is dns.ClientMap's output: "ip name template" for every qube behind
+sys-fw. sys-dns logs qube names from it; sys-fw decides from it which qubes
+are contained (containment), so it has to be current: a qube missing from the map
+is treated as contained. Halted qubes are in the map too, so a push is only
+needed when qubes are added or removed, change netvm or ip, or when sys-dns
+or sys-fw start. Events come in bursts, so pushes wait DELAY seconds.
+
+Pushes run one at a time: events that arrive during a push cause one more
+push after it (again after DELAY), built from the map as it is then. Two
+pushes in parallel could land out of order and leave the older map in
+place.
+"""
+import asyncio
+import subprocess
+
+import qubesadmin
+import qubesadmin.events
+
+TARGETS = ("sys-dns", "sys-fw")
+EVENTS = ("domain-add", "domain-delete", "domain-pre-start", "domain-start",
+          "property-set:netvm", "property-reset:netvm", "property-set:ip")
+DELAY = 0.3
+
+app = qubesadmin.Qubes()
+pusher = None  # the task that waits and pushes; None or done when idle
+dirty = False  # an event came after the last push started
+
+
+def push():
+    clientmap = subprocess.run(["/etc/qubes-rpc/dns.ClientMap"],
+                               capture_output=True, text=True).stdout
+    for target in TARGETS:
+        try:
+            # Not app.domains[...]: qubesadmin isn't safe to use from this
+            # worker thread while the dispatcher is listening.
+            if subprocess.run(["qvm-check", "--quiet", "--running", target],
+                              stderr=subprocess.DEVNULL).returncode:
+                continue
+            subprocess.run(["qvm-run", "--pass-io", "--no-autostart", "--user=root", "--service",
+                            target, "netsvc.ClientMap"],
+                           input=clientmap, text=True, timeout=30,
+                           stdout=subprocess.DEVNULL, check=True)
+        except Exception as e:  # keep going; the next event retries
+            print(f"push to {target} failed: {e!r}", flush=True)
+
+
+async def push_while_dirty():
+    global dirty
+    while dirty:
+        await asyncio.sleep(DELAY)
+        dirty = False
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, push)
+        except Exception as e:  # e.g. dns.ClientMap missing; the next event retries
+            print(f"push failed: {e!r}", flush=True)
+
+
+def on_event(subject, event, **kwargs):
+    global pusher, dirty
+    dirty = True
+    # The loop runs one thing at a time, so a pusher that isn't done will
+    # still see dirty before it finishes.
+    if pusher is None or pusher.done():
+        pusher = asyncio.ensure_future(push_while_dirty())
+
+
+async def main():
+    dispatcher = qubesadmin.events.EventsDispatcher(app)
+    for event in EVENTS:
+        dispatcher.add_handler(event, on_event)
+    await asyncio.get_running_loop().run_in_executor(None, push)
+    await dispatcher.listen_for_events()
+
+
+asyncio.run(main())

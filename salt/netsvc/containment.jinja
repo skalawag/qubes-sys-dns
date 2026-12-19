@@ -1,0 +1,22 @@
+{#- The contained qubes, and the names each may reach. A key is a qube's
+    name, or a disposable template's name (then it covers its disposables). A
+    contained qube may start connections only to addresses sys-dns returned to
+    it for these names. "name" matches that name only; "*.name" matches its
+    subdomains, not the name itself. An empty list means DNS only. Qubes not
+    listed are open (not contained).
+
+    Used by netsvc.dom0 (netsvc-check), netsvc.sys-fw, netsvc.sys-dns and
+    netsvc.disposables: apply all four after a change (deploy.sh does). Apply
+    it before a newly listed qube starts: until then it is open.
+
+    To find what a qube needs: contain it with a short list, use it, and run
+    `netsvc-why <qube>` in dom0; add only the names it really needs.
+
+    netsvc-dvm fetches the blocklists (netsvc.blocklists). contain-test is
+    for netsvc-selftest (netsvc.test creates it); its list is the one the
+    selftest expects.
+    Put no comments inside the literal below: they break the render. #}
+{%- set contained = {
+  'netsvc-dvm': ['raw.githubusercontent.com'],
+  'contain-test': ['example.com', 'wikipedia.org', '*.wikipedia.org'],
+} %}

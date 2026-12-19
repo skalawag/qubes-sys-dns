@@ -1,0 +1,200 @@
+#!/usr/bin/python3
+"""qrexec service in sys-fw, called by sys-dns (dns-feed) over one long-lived
+connection. Only sys-dns may call it, as root
+(/etc/qubes/policy.d/30-netsvc.policy). Two kinds of line:
+
+  client destination seconds [name]
+      lets a contained client start connections to destination for that long
+      (set ip sysfw allowed). name is the name whose answer held the address;
+      it is remembered so the pair can be taken back (below).
+  policy client [pattern...]
+      the client's names are now these patterns (dns-feed sends it when the
+      policy or the qube map changes). Pairs opened only for names that no
+      longer match are deleted now, not left to expire.
+
+What sys-dns is trusted to ask is limited, so a compromised sys-dns can't
+open everything:
+  - the client must be in the qube map and contained;
+  - the destination must be a public address (not private, loopback,
+    link-local, multicast or reserved), with one exception: an exact address
+    in 100.64.0.0/10 (Tailscale's range) that sys-fw's own file
+    TAILNET_FILE lists. These states write no such file; if you add one, by
+    hand in sys-fw, sys-dns cannot add to it, and entries outside
+    100.64.0.0/10 are ignored, so it cannot open a LAN or any other private
+    address;
+  - a client holds at most MAX_PAIRS pairs at once;
+  - a pair remembers its first MAX_NAMES names (dns-feed's table keeps the
+    same ones, so both agree on what to revoke after a reconnect).
+Each refusal goes to syslog (tag netsvc.Allow).
+
+The timeout is clamped to MIN..MAX seconds. A pair that still has more than
+half its time left isn't touched again, to keep nft calls rare. A pair
+without a known name is never revoked, only left to expire; that covers pairs
+sent in the old format and pairs already in the set when this service starts
+(after dns-feed reconnects). Restarting sys-fw clears them all. On every
+new connection dns-feed first replays the pairs it opened that have enough
+time left, with their names and remaining time (so nothing is extended
+past its expiry), then the policy lines: replayed pairs get their names
+back and can be revoked, and after a sys-fw restart they are opened again
+until their original expiry.
+"""
+import ipaddress
+import json
+import subprocess
+import sys
+import syslog
+import time
+
+sys.path.insert(0, "/usr/lib/netsvc")
+import netsvc_policy  # noqa: E402
+
+MIN, MAX = netsvc_policy.PAIR_MIN, netsvc_policy.PAIR_MAX
+MAX_PAIRS = netsvc_policy.MAX_PAIRS
+MAX_NAMES = netsvc_policy.MAX_NAMES  # dns-feed's table keeps the same ones
+NOT_PUBLIC = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4",
+    "240.0.0.0/4")]
+# The one range that may have named exceptions (see the top of this file), and
+# the file that names them: one address per line, # for comments.
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
+TAILNET_FILE = "/rw/config/netsvc/tailnet-addresses"
+
+syslog.openlog("netsvc.Allow")
+pairs = {}  # (client, destination) -> [expires, set of names]
+capped = set()  # pairs that reached MAX_NAMES (logged once)
+
+
+def load_existing():
+    """Pairs already in the set (this service may be a new connection):
+    count them against the cap and keep their expiry; their names are
+    unknown."""
+    try:
+        out = subprocess.run(["nft", "-j", "list", "set", "ip", "sysfw", "allowed"],
+                             capture_output=True, text=True, check=True).stdout
+        now = time.monotonic()
+        for item in json.loads(out)["nftables"]:
+            for elem in item.get("set", {}).get("elem", []):
+                elem = elem.get("elem", {})
+                client, dest = elem["val"]["concat"]
+                pairs[(client, dest)] = [now + elem.get("expires", 0), set()]
+    except Exception as e:
+        syslog.syslog(syslog.LOG_WARNING, f"could not read the allowed set: {e!r}")
+
+
+def refuse(why, line):
+    # The line comes from sys-dns: printable ASCII only in the log, which
+    # netsvc-why shows in dom0.
+    shown = "".join(c if " " <= c <= "~" else "?" for c in line[:200])
+    syslog.syslog(syslog.LOG_WARNING, f"refused ({why}): {shown}")
+
+
+def nft(text):
+    subprocess.run(["nft", "-f", "-"], text=True, input=text)
+
+
+def active(client, now):
+    return sum(1 for (c, _), (until, _) in pairs.items()
+               if c == client and until > now)
+
+
+def prune(now):
+    for key in [k for k, (until, _) in pairs.items() if until <= now]:
+        del pairs[key]
+        capped.discard(key)
+
+
+def tailnet_exception(address):
+    """True if this address is in TAILNET_FILE and in the tailnet range. Read
+    on each call (they are rare); a missing or unreadable file is no
+    exception, and so are lines that aren't addresses."""
+    if address not in TAILNET:
+        return False
+    try:
+        with open(TAILNET_FILE, encoding="ascii") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    for text in lines:
+        text = text.split("#", 1)[0].strip()
+        try:
+            if ipaddress.IPv4Address(text) == address:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def add(client, dest, seconds, name, line):
+    contained = netsvc_policy.patterns_for(client) is not None
+    if not (contained and netsvc_policy.identify(client)):
+        return refuse("client not in the map or not contained", line)
+    address = ipaddress.IPv4Address(dest)
+    # The list above, and Python's own (documentation, benchmarking and
+    # other special-purpose ranges).
+    if not tailnet_exception(address) and (
+            any(address in net for net in NOT_PUBLIC)
+            or not address.is_global):
+        return refuse("destination not public", line)
+    now = time.monotonic()
+    key = (client, dest)
+    held = pairs.get(key)
+    if held is None or held[0] <= now:
+        if active(client, now) >= MAX_PAIRS:
+            return refuse("too many pairs for the client", line)
+        held = pairs[key] = [0.0, set()]
+        capped.discard(key)
+    if name and name not in held[1]:
+        if len(held[1]) < MAX_NAMES:
+            held[1].add(name)
+        elif key not in capped:
+            capped.add(key)
+            refuse(f"pair already has {MAX_NAMES} names; this one not remembered", line)
+    if held[0] > now + seconds / 2:
+        return
+    # add (a no-op if present), delete, add again: renews the timeout in one
+    # transaction, whether or not the pair was there.
+    pair = f"{client} . {dest}"
+    nft(f"add element ip sysfw allowed {{ {pair} timeout 1s }}\n"
+        f"delete element ip sysfw allowed {{ {pair} }}\n"
+        f"add element ip sysfw allowed {{ {pair} timeout {seconds}s }}\n")
+    held[0] = now + seconds
+
+
+def revalidate(client, patterns):
+    now = time.monotonic()
+    prune(now)
+    doomed = [key for key, (_, names) in pairs.items()
+              if key[0] == client and names
+              and not any(netsvc_policy.matches(n, patterns) for n in names)]
+    if not doomed:
+        return
+    nft("".join(f"add element ip sysfw allowed {{ {c} . {d} timeout 1s }}\n"
+                f"delete element ip sysfw allowed {{ {c} . {d} }}\n"
+                for c, d in doomed))
+    for key in doomed:
+        del pairs[key]
+        capped.discard(key)
+    syslog.syslog(f"revoked {len(doomed)} pair(s) of {client}")
+
+
+load_existing()
+last_prune = time.monotonic()
+for line in sys.stdin:
+    fields = line.split()
+    try:
+        if fields and fields[0] == "policy":
+            revalidate(str(ipaddress.IPv4Address(fields[1])), fields[2:])
+        else:
+            client, dest, seconds = fields[:3]
+            # From here on only the parsed, canonical forms reach nft.
+            client = str(ipaddress.IPv4Address(client))
+            dest = str(ipaddress.IPv4Address(dest))
+            seconds = max(MIN, min(int(seconds), MAX))
+            add(client, dest, seconds, fields[3] if len(fields) > 3 else None,
+                line.strip())
+    except (ValueError, IndexError):
+        continue
+    if time.monotonic() - last_prune > 60:
+        last_prune = time.monotonic()
+        prune(last_prune)

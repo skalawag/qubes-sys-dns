@@ -1,0 +1,21 @@
+#!/bin/sh
+# sys-fw: rebuild the set of open (not contained) clients, ip sysfw open, from
+# the ip -> qube map and the containment policy, in one atomic nft
+# transaction. A client in neither file isn't open, so it's contained: new
+# qubes fail closed until the map names them. Run whenever either file
+# changes (netsvc.ClientMap's hook, netsvc-fw-load, netsvc.sys-fw).
+set -eu
+map=/run/netsvc/clientmap
+policy=/rw/config/netsvc/contained
+sysdns=10.137.0.53
+[ -s "$map" ] || exit 0
+# Our rules not loaded yet (before the first boot with them): nothing to sync.
+nft list set ip sysfw open >/dev/null 2>&1 || exit 0
+open=$(awk -v sysdns="$sysdns" '
+  FILENAME == ARGV[1] { if (NF && $1 !~ /^#/) contained[$1] = 1; next }
+  !($2 in contained) && !($3 in contained) { printf "%s, ", $1 }
+  END { printf "%s", sysdns }' "$policy" "$map")
+nft -f - <<NFT
+flush set ip sysfw open
+add element ip sysfw open { $open }
+NFT

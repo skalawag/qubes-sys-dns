@@ -1,0 +1,256 @@
+#!/bin/bash
+# dom0: test the network services end to end, from the outside: the same
+# checks as the README's "Checking it", run for you. Prints ok / warn / FAIL for each
+# and exits 1 if anything failed. Managed by Salt (netsvc.dom0).
+#
+#   netsvc-selftest           services, map, lookups, containment, limits
+#   netsvc-selftest --quick   the same without the disposables (faster)
+#   netsvc-selftest --full    also the two intrusive tests: a removed name is
+#                             cut at once (edits contain-test's list in
+#                             sys-dns for ten seconds, then restores it), and
+#                             the rate limit (a three-second DNS flood)
+#
+# It starts contain-test if it is halted, and leaves it running. The
+# containment tests assume contain-test's list is the one in
+# containment.jinja (example.com, wikipedia.org and *.wikipedia.org).
+# Use of disposables: one default-dvm and one netsvc-dvm, each a minute at
+# most. The blocklist test takes a name from the first blocklist zone, so it
+# keeps working as the lists change.
+
+mode=${1:-standard}
+case "$mode" in standard|--quick|--full) ;; *) echo "usage: netsvc-selftest [--quick|--full]"; exit 2 ;; esac
+
+pass=0; fail=0; warns=0
+ok()   { echo "ok    $*"; pass=$((pass + 1)); }
+bad()  { echo "FAIL  $*"; fail=$((fail + 1)); }
+warn() { echo "warn  $*"; warns=$((warns + 1)); }
+section() { echo; echo "== $*"; }
+
+# expect DESCRIPTION REGEX OUTPUT
+expect() {
+  if printf '%s' "$3" | grep -Eq "$2"; then ok "$1"
+  else bad "$1 (got: $(printf '%s' "$3" | head -c 150 | tr '\n' ' '))"; fi
+}
+# Run in a qube: as the user, or as root. The script comes from stdin when
+# there is one ("bash -s"), else the command is the argument.
+inq()   { qvm-run -p "$1" "$2" </dev/null 2>&1; }
+inroot() { qvm-run -p -u root "$1" "$2" </dev/null 2>&1; }
+# value KEY OUTPUT: the text after KEY= on its line.
+value() { printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -1; }
+
+section "the qubes are up"
+for vm in sys-fw sys-dns; do
+  if qvm-check --quiet --running "$vm" 2>/dev/null; then ok "$vm is running"
+  else bad "$vm is not running"; fi
+done
+[ $fail -eq 0 ] || { echo; echo "Cannot go on."; exit 1; }
+have_test=0
+if qvm-check --quiet contain-test 2>/dev/null; then
+  have_test=1
+  qvm-check --quiet --running contain-test 2>/dev/null || { echo "(starting contain-test)"; qvm-start contain-test >/dev/null 2>&1; sleep 8; }
+else
+  warn "no contain-test qube (netsvc.test creates it): containment tests skipped"
+fi
+
+section "coverage"
+out=$(netsvc-check 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "netsvc-check: $out" || bad "netsvc-check: $out"
+
+section "services"
+expect "dom0: map pusher and blocklist timer active" '^active$' "$(systemctl is-active netsvc-clientmap-pusher netsvc-blocklists.timer | sort -u | tr '\n' ' ' | sed 's/ $//')"
+expect "sys-dns: unbound, dns-feed, dns-qube-log active" '^active$' "$(inroot sys-dns 'systemctl is-active unbound dns-feed dns-qube-log' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+expect "sys-fw: its nftables table and sets are loaded" 'open.*allowed|allowed.*open' "$(inroot sys-fw 'nft list table ip sysfw | grep -E "^\s+set " | tr -d "\n"')"
+expect "sys-fw: forwarded IPv6 from clients is dropped" 'iifgroup 2 counter.* drop' "$(inroot sys-fw 'nft list table ip6 sysfw')"
+expect "sys-fw: the Qubes firewall service is off" '^(inactive|failed|unknown)' "$(inroot sys-fw 'systemctl is-active qubes-firewall')"
+modules=$(inroot sys-dns 'unbound-control status | grep modules')
+if inroot sys-dns 'grep -q python-script /rw/config/unbound.d/policy.conf && echo on' | grep -q on; then
+  expect "unbound: the containment module is loaded" 'python' "$modules"
+else
+  warn "the containment module is switched off (dns_containment = false): contained qubes can use DNS freely"
+fi
+upstream=$(inroot sys-dns 'head -1 /rw/config/unbound.d/upstream.conf' | sed 's/.*upstream = //')
+fwd=$(inroot sys-dns 'unbound-control list_forwards')
+case "$upstream" in
+  recursion) if [ -z "$fwd" ] || printf '%s' "$fwd" | grep -q 'No entries'; then ok "upstream is recursion: no forwarders"
+             else bad "upstream is recursion but unbound forwards: $fwd"; fi ;;
+  dot)       expect "upstream is DoT: forwarding to port 853" '853' "$fwd" ;;
+  dnscrypt)  expect "upstream is DNSCrypt: forwarding to dnscrypt-proxy" '127\.0\.0\.1' "$fwd"
+             expect "dnscrypt-proxy is active" '^active$' "$(inroot sys-dns 'systemctl is-active dnscrypt-netsvc')" ;;
+  *)         bad "upstream.conf names an unknown upstream: $upstream" ;;
+esac
+
+section "the IP -> qube map is current"
+want=$(/etc/qubes-rpc/dns.ClientMap </dev/null | LC_ALL=C sort)
+for vm in sys-dns sys-fw; do
+  have=$(inroot "$vm" 'LC_ALL=C sort /run/netsvc/clientmap')
+  [ "$want" = "$have" ] && ok "$vm has dom0's current map" || bad "$vm's map differs from dom0's (is netsvc-clientmap-pusher running?)"
+done
+expect "sys-fw: the open set has entries" '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$(inroot sys-fw 'nft list set ip sysfw open')"
+
+section "blocklists"
+zones=$(inroot sys-dns 'grep -c "^rpz:" /rw/config/unbound.d/rpz.conf')
+# unbound-control lists every auth zone; any you add yourself (local names in
+# /rw/config/unbound.d) count too.
+extra=$(inroot sys-dns 'cat /rw/config/unbound.d/*.conf 2>/dev/null | grep -c "^ *auth-zone:" || true')
+loaded=$(inroot sys-dns 'unbound-control list_auth_zones | wc -l')
+want=$((zones + ${extra:-0}))
+[ "$want" = "$loaded" ] && ok "$loaded zones loaded, as configured ($zones in rpz.conf, ${extra:-0} other)" || bad "rpz.conf lists $zones zones and other files ${extra:-0}, unbound has $loaded"
+old=$(inroot sys-dns 'find /rw/config/unbound.d/rpz -name "*.zone" ! -name allow.zone -mmin +1440')
+[ -z "$old" ] && ok "every blocklist was refreshed in the last 24 hours" || warn "blocklist not refreshed for over a day: $(echo $old)"
+blk=$(inroot sys-dns 'z=$(ls /rw/config/unbound.d/rpz/*.zone | grep -v allow | head -1); grep -m1 -E "^[a-z0-9][a-z0-9.-]* CNAME \.$" "$z" | cut -d" " -f1')
+[ -n "$blk" ] || warn "no blocklist entry found to test with (lists not fetched yet?)"
+
+section "logs"
+expect "lookups are logged with qube names" '^[1-9]' "$(inroot sys-dns 'grep -c -E " query [a-z0-9-]+ [0-9.]+ " /rw/dnslog/queries.log')"
+size=$(inroot sys-dns 'stat -c %s /rw/dnslog/queries.log')
+[ "${size:-0}" -lt 52428800 ] && ok "queries.log is under its 50 MB rotation size" || warn "queries.log is ${size} bytes"
+
+# --- an open qube ---------------------------------------------------------
+if [ "$mode" != "--quick" ]; then
+  section "an open qube (a fresh default-dvm disposable)"
+  res=$(qvm-run -p --dispvm=default-dvm 'bash -s' 2>&1 <<EOF
+r() { getent ahostsv4 "\$1" >/dev/null 2>&1 && echo "\$2=yes" || echo "\$2=no"; }
+r example.com plain
+[ -n "$blk" ] && r "$blk" blocked
+r dnssec-failed.org dnssec
+r use-application-dns.net canary
+r localtest.me private
+r dns.google doh
+timeout 5 bash -c 'exec 3<>/dev/tcp/8.8.8.8/53' 2>/dev/null && echo tcp53=open || echo tcp53=blocked
+timeout 5 bash -c 'exec 3<>/dev/tcp/9.9.9.9/853' 2>/dev/null && echo tcp853=open || echo tcp853=blocked
+echo v6=\$(curl -6 -sS -m5 -o /dev/null -w '%{http_code}' 'https://[2606:4700:4700::1111]/' 2>/dev/null)
+EOF
+)
+  expect "a normal name resolves" '^yes$' "$(value plain "$res")"
+  if [ -n "$blk" ]; then expect "a blocklisted name ($blk) is blocked" '^no$' "$(value blocked "$res")"; fi
+  expect "a name with broken DNSSEC fails" '^no$' "$(value dnssec "$res")"
+  expect "the DoH canary (use-application-dns.net) has no answer" '^no$' "$(value canary "$res")"
+  expect "a public name pointing at 127.0.0.1 (localtest.me) is refused" '^no$' "$(value private "$res")"
+  expect "an encrypted-DNS server name (dns.google) is blocked" '^no$' "$(value doh "$res")"
+  expect "direct DNS to 8.8.8.8:53 is blocked" '^blocked$' "$(value tcp53 "$res")"
+  expect "direct DNS-over-TLS to 9.9.9.9:853 is blocked" '^blocked$' "$(value tcp853 "$res")"
+  expect "no IPv6 route out for an open qube" '^000$' "$(value v6 "$res")"
+fi
+
+# --- a contained qube -----------------------------------------------------
+if [ $have_test -eq 1 ]; then
+  section "a contained qube (contain-test)"
+  inroot contain-test 'resolvectl flush-caches' >/dev/null
+  res=$(qvm-run -p contain-test 'bash -s' 2>&1 <<'EOF'
+echo listed=$(curl -sS -m12 -o /dev/null -w '%{http_code}' https://example.com 2>/dev/null)
+echo unlisted_conn=$(curl -sS -m6 -o /dev/null -w '%{http_code}' https://github.com 2>/dev/null)
+echo fresh=$(dig +time=3 +tries=1 fresh-$RANDOM.example.net 2>/dev/null | grep -o 'status: [A-Z]*' | head -1)
+echo wild=$(dig +time=3 +tries=1 fresh-$RANDOM.en.wikipedia.org 2>/dev/null | grep -o 'status: [A-Z]*' | head -1)
+echo v6=$(curl -6 -sS -m5 -o /dev/null -w '%{http_code}' 'https://[2606:4700:4700::1111]/' 2>/dev/null)
+EOF
+)
+  expect "a listed name resolves and connects (example.com)" '^[23][0-9][0-9]$' "$(value listed "$res")"
+  expect "an unlisted site can't be reached (github.com)" '^000$' "$(value unlisted_conn "$res")"
+  expect "a fresh unlisted name is REFUSED" 'REFUSED' "$(value fresh "$res")"
+  expect "a fresh name under a listed wildcard is answered (*.wikipedia.org)" 'NXDOMAIN|NOERROR' "$(value wild "$res")"
+  expect "no IPv6 route out for a contained qube" '^000$' "$(value v6 "$res")"
+
+  section "contained disposable and unmapped client"
+  expect "sys-fw (not in the map) is REFUSED for a fresh name" 'REFUSED' "$(inroot sys-fw 'dig @10.137.0.53 fresh-$RANDOM.example.com +time=3 +tries=1 | grep -o "status: [A-Z]*"')"
+  if [ "$mode" != "--quick" ] && qvm-check --quiet netsvc-dvm 2>/dev/null; then
+    res=$(qvm-run -p --dispvm=netsvc-dvm 'bash -s' 2>&1 <<'EOF'
+echo listed=$(getent ahostsv4 raw.githubusercontent.com >/dev/null 2>&1 && echo yes || echo no)
+echo fresh=$(dig +time=3 +tries=1 fresh-$RANDOM.example.com 2>/dev/null | grep -o 'status: [A-Z]*' | head -1)
+EOF
+)
+    expect "a disposable of a contained template resolves its listed name" '^yes$' "$(value listed "$res")"
+    expect "it is REFUSED for a fresh unlisted name from its first query" 'REFUSED' "$(value fresh "$res")"
+  fi
+
+  section "what sys-dns may ask sys-fw to open"
+  ct=$(qvm-prefs contain-test ip); op=$(qvm-prefs default-dvm ip)
+  before=$(inroot sys-fw 'journalctl -t netsvc.Allow --no-pager | grep -c selftest')
+  inroot sys-dns "printf '%s\n' '$ct 10.137.0.1 900 selftest' '$ct 127.0.0.1 900 selftest' '$ct 192.168.1.1 900 selftest' '$op 8.8.8.8 900 selftest' '10.250.250.250 8.8.4.4 900 selftest' | qrexec-client-vm sys-fw netsvc.Allow" >/dev/null
+  sleep 2
+  after=$(inroot sys-fw 'journalctl -t netsvc.Allow --no-pager | grep -c selftest')
+  [ $((after - before)) -eq 5 ] && ok "netsvc.Allow refused all 5 bad requests (private and loopback destinations, an open qube, an unmapped client)" \
+    || bad "netsvc.Allow logged $((after - before)) of 5 expected refusals"
+  expect "none of them is in the allowed set" '^0$' "$(inroot sys-fw 'nft list set ip sysfw allowed | grep -cE "10\.137\.0\.1 |127\.0\.0\.1 |192\.168\.1\.1 |8\.8\.8\.8|8\.8\.4\.4"')"
+
+  # A disposable is not contained, so a contained qube must not be able to
+  # start or use one (netsvc/disposables.sls). Each call below would start a
+  # networked disposable if the policy let it through.
+  section "contained qubes can't use disposables"
+  with=""
+  for q in $(inroot sys-dns 'cut -d" " -f1 /rw/config/netsvc/contained' | grep -E '^[A-Za-z0-9_-]+$'); do
+    qvm-check --quiet "$q" 2>/dev/null || continue
+    [ -n "$(qvm-prefs "$q" default_dispvm 2>/dev/null)" ] && with="$with $q"
+  done
+  [ -z "$with" ] && ok "no contained qube has a default disposable template" \
+    || bad "contained qubes with a default_dispvm:$with (apply netsvc.disposables)"
+  # Offline qubes too (no netvm, serving network to nobody), if lock_offline
+  # is on in config.jinja.
+  if grep -qs '^# lock_offline: True' /etc/qubes/policy.d/30-netsvc-disposables.policy; then
+  used=$(qvm-ls --raw-data --fields NETVM | sort -u); with=""
+  for q in $(qvm-ls --raw-data --fields NAME,CLASS,NETVM | awk -F'|' '$3 == "-" && ($2 == "AppVM" || $2 == "DispVM" || $2 == "StandaloneVM") {print $1}'); do
+    printf '%s\n' "$used" | grep -qxF -- "$q" && continue
+    [ -n "$(qvm-prefs "$q" default_dispvm 2>/dev/null)" ] && with="$with $q"
+  done
+  [ -z "$with" ] && ok "no offline qube has a default disposable template" \
+    || bad "offline qubes with a default_dispvm:$with (apply netsvc.disposables)"
+  fi
+  for t in @dispvm @dispvm:default-dvm; do
+    expect "contain-test can't run a command in $t" 'Request refused' \
+      "$(inq contain-test "echo 'echo REACHED' | timeout 60 qrexec-client-vm $t qubes.VMShell")"
+  done
+  expect "contain-test can't open a URL in a disposable or another qube" 'Request refused' \
+    "$(inq contain-test "echo https://example.org/ | timeout 30 qrexec-client-vm @default qubes.OpenURL")"
+fi
+
+# --- the intrusive tests --------------------------------------------------
+if [ "$mode" = "--full" ]; then
+  if [ $have_test -eq 1 ]; then
+    section "full: a removed name is cut at once"
+    list=/rw/config/netsvc/contained
+    inroot sys-dns "cp $list /tmp/contained.selftest"
+    inroot contain-test 'resolvectl flush-caches' >/dev/null
+    c1=$(inq contain-test "curl -sS -m10 -o /dev/null -w '%{http_code}' https://en.wikipedia.org 2>/dev/null")
+    expect "wikipedia works while it is on the list" '^[23][0-9][0-9]$' "$c1"
+    inroot sys-dns "sed -i 's/ wikipedia.org \*.wikipedia.org//' $list"
+    if [ "$(inroot sys-dns "cmp -s $list /tmp/contained.selftest && echo same")" = same ]; then
+      warn "could not edit contain-test's list (its line is not the usual one): removal test skipped"
+    else
+      sleep 8
+      c2=$(inq contain-test "curl -sS -m6 -o /dev/null -w '%{http_code}' https://en.wikipedia.org 2>/dev/null")
+      c3=$(inq contain-test "curl -sS -m10 -o /dev/null -w '%{http_code}' https://example.com 2>/dev/null")
+      expect "wikipedia is cut within 8 seconds of the change" '^000$' "$c2"
+      expect "example.com, still listed, keeps working" '^[23][0-9][0-9]$' "$c3"
+    fi
+    inroot sys-dns "cp /tmp/contained.selftest $list; rm /tmp/contained.selftest"
+    sleep 6
+    inroot contain-test 'resolvectl flush-caches' >/dev/null
+    c4=$(inq contain-test "curl -sS -m12 -o /dev/null -w '%{http_code}' https://en.wikipedia.org 2>/dev/null")
+    expect "and works again once the list is restored" '^[23][0-9][0-9]$' "$c4"
+  fi
+
+  section "full: the rate limit"
+  n0=$(inroot sys-dns 'unbound-control stats_noreset | sed -n "s/^total.num.queries_ip_ratelimited=//p"')
+  qvm-run -p --dispvm=default-dvm 'python3 -' >/dev/null 2>&1 <<'EOF'
+import socket, struct, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setblocking(False)
+name = b"".join(bytes([len(p)]) + p.encode() for p in "example.com".split("."))
+body = name + b"\0" + struct.pack(">HH", 1, 1)
+t, n = time.time(), 0
+while time.time() - t < 3:
+    try:
+        s.sendto(struct.pack(">HHHHHH", n & 0xffff, 0x0100, 1, 0, 0, 0) + body, ("10.139.1.1", 53))
+    except BlockingIOError:
+        pass
+    n += 1
+EOF
+  n1=$(inroot sys-dns 'unbound-control stats_noreset | sed -n "s/^total.num.queries_ip_ratelimited=//p"')
+  [ "${n1:-0}" -gt "${n0:-0}" ] && ok "a flood was rate-limited ($((n1 - n0)) queries dropped)" || bad "a three-second flood was not rate-limited"
+  if [ $have_test -eq 1 ]; then
+    expect "another qube still resolves afterwards" '^yes$' "$(inq contain-test 'getent ahostsv4 example.com >/dev/null 2>&1 && echo yes || echo no')"
+  fi
+fi
+
+echo
+echo "$pass ok, $warns warning(s), $fail failed"
+[ $fail -eq 0 ]

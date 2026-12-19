@@ -1,0 +1,16 @@
+{#- Settings for the network services (salt/netsvc, and the browser policy).
+      base_template      cloned (never changed) to make the template
+      template           the template for sys-fw, sys-dns and netsvc-dvm
+      browser_templates  where salt/browser-policy goes, if you use it
+      lock_offline       netsvc.disposables also locks qubes with no netvm
+                         (vaults and the like), so they can't hand data to a
+                         networked disposable. Off by default: it is not
+                         about DNS, and it stops those qubes opening links
+                         or files elsewhere. See disposables.sls.
+    Change the template names when Qubes ships newer templates. #}
+{%- set netsvc = {
+  'base_template': 'fedora-44-minimal',
+  'template': 'fedora-44-netsvc',
+  'browser_templates': ['fedora-44-xfce', 'debian-13-xfce'],
+  'lock_offline': False,
+} %}

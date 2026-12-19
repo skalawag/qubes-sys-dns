@@ -1,0 +1,54 @@
+#!/bin/sh
+# dom0: list everything whose network traffic bypasses sys-fw, so coverage
+# can't slip quietly. Exits 1 if it finds anything. Managed by Salt
+# (netsvc.dom0).
+#
+# A qube is covered if its netvm is sys-fw, or sys-whonix (which is behind
+# sys-fw; Tor resolves names itself). The exceptions below are deliberate.
+# A contained qube (or a disposable of a contained template) is only
+# contained behind sys-fw itself: behind sys-whonix or anything else its
+# traffic never meets containment. No exceptions for those.
+# The chain and the fallback. Add any qube you deliberately keep off
+# sys-fw (space-separated), or put them in /etc/netsvc/check-exceptions.
+EXCEPTIONS="sys-fw sys-firewall"
+[ -r /etc/netsvc/check-exceptions ] && EXCEPTIONS="$EXCEPTIONS $(grep -v '^#' /etc/netsvc/check-exceptions | tr '\n' ' ')"
+
+status=0
+fail() { echo "BYPASS: $*"; status=1; }
+note() { echo "note:   $*"; }
+
+# sys-fw's own uplink must be sys-net: anything else upstream of sys-fw is a
+# finding.
+fw_up=$(qvm-prefs -- sys-fw netvm 2>/dev/null || true)
+[ "$fw_up" = sys-net ] || fail "sys-fw's uplink is ${fw_up:-nothing}, not sys-net"
+
+[ "$(qubes-prefs default_netvm)" = sys-fw ] || fail "default_netvm is $(qubes-prefs default_netvm)"
+[ "$(qvm-prefs default-dvm netvm)" = sys-fw ] || fail "default-dvm's netvm is $(qvm-prefs default-dvm netvm)"
+# Updates (the proxy in sys-net, updatevm) and the clock (clockvm) are left as
+# Qubes set them, so they aren't checked here.
+
+CONTAINED=/etc/netsvc/contained   # netsvc.dom0, from containment.jinja
+SYSDNS=10.137.0.53   # sys-dns's fixed ip (netsvc/create.sls)
+qubes=$(qvm-ls --raw-data --fields name,netvm,class,template,ip)
+
+# sys-fw and sys-dns trust this address as sys-dns. Qubes derives default ips
+# from the qid (qid 53 -> 10.137.0.53) and doesn't check they are unique.
+holders=$(echo "$qubes" | awk -F'|' -v a="$SYSDNS" '$5 == a { printf "%s ", $1 }')
+[ "$holders" = "sys-dns " ] || fail "$SYSDNS must be sys-dns's ip and no other qube's; held by: ${holders:-nothing}"
+
+bad=$(echo "$qubes" | awk -F'|' -v ex=" $EXCEPTIONS " '
+  $2 != "-" && $2 != "sys-fw" && $2 != "sys-whonix" && index(ex, " " $1 " ") == 0 { print $1 " -> " $2 }')
+[ -n "$bad" ] && echo "$bad" | while read -r line; do echo "BYPASS: $line"; done && status=1
+
+if [ -s "$CONTAINED" ]; then
+  uncontained=$(echo "$qubes" | awk -v list="$CONTAINED" '
+    FILENAME == list { if (NF && $1 !~ /^#/) c[$1] = 1; next }
+    $2 != "-" && $2 != "sys-fw" && ($1 in c || ($3 == "DispVM" && $4 in c)) {
+      print $1 " -> " $2 ($1 in c ? "" : " (disposable of " $4 ")") }' FS=' ' "$CONTAINED" FS='|' -)
+  [ -n "$uncontained" ] && echo "$uncontained" | while read -r line; do echo "UNCONTAINED: $line"; done && status=1
+else
+  fail "no $CONTAINED (apply netsvc.dom0): can't check the contained qubes"
+fi
+
+[ $status -eq 0 ] && echo "ok: every networked qube goes through sys-fw (exceptions: $EXCEPTIONS); every contained one has it as netvm"
+exit $status

@@ -1,0 +1,13 @@
+#!/bin/sh
+# sys-dns and sys-fw: fetch the ip -> qube map from dom0 (dns.ClientMap) and
+# install it through netsvc.ClientMap, as a push from dom0 would. Run from
+# rc.local in the background: qrexec isn't ready that early, so it retries for
+# up to a minute. Never installs an empty map. dom0's pusher also sends the
+# map once the qube has started.
+for _ in $(seq 60); do
+  map=$(qrexec-client-vm dom0 dns.ClientMap 2>/dev/null) && [ -n "$map" ] &&
+    { printf '%s\n' "$map" | /etc/qubes-rpc/netsvc.ClientMap; exit 0; }
+  sleep 1
+done
+echo "netsvc-fetch-clientmap: no map from dom0" >&2
+exit 1

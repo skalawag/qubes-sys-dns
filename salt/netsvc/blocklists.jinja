@@ -1,0 +1,14 @@
+{#- Blocklists for sys-dns, shared by netsvc.sys-dns (unbound config) and
+    netsvc.blocklists (fetching). Each is an RPZ zone file at a URL.
+    Names: lowercase letters, digits and dashes.
+    hagezi-doh lists the names of encrypted-DNS servers (DoH, DoT, DoQ): a
+    browser or app that looks one up to bypass sys-dns gets no answer. One
+    that connects to an address it already knows isn't stopped, so this is a
+    partial measure. #}
+{%- set blocklists = {
+  'hagezi-pro': 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/rpz/pro.txt',
+  'hagezi-doh': 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/rpz/doh.txt',
+} %}
+{#- Names never blocked, with their subdomains. Checked before the lists. #}
+{%- set allow = [
+] %}

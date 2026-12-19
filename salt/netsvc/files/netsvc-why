@@ -1,0 +1,146 @@
+#!/bin/bash
+# dom0: why did a page fail in a contained qube? Reads what sys-dns and sys-fw
+# logged for that qube and says what was refused. Managed by Salt
+# (netsvc.dom0).
+#
+#   netsvc-why QUBE [MINUTES]      (default 30)
+#
+# QUBE is the qube's name; for a disposable of a contained template, the
+# disposable's name (dispNNNN). Three kinds of refusal can break a page:
+#   - DNS: a name that isn't on the qube's list gets REFUSED (sys-dns's
+#     containment.log, "unlisted"). This is the usual cause. Add the names
+#     the page needs to the qube's list in netsvc/containment.jinja.
+#   - sys-fw: a connection to an address nothing opened is dropped. Most are
+#     the harmless first connection (the first packet goes out a few
+#     milliseconds before sys-fw has the address; the retry works). One to an
+#     address no allowed name returned means the qube used an address it
+#     wasn't given by DNS.
+#   - the blocklist: a name on a blocklist gets NXDOMAIN. Not containment.
+# sys-fw logs at most 5 drops a second, so its counts are lower bounds.
+
+qube=${1:-}; mins=${2:-30}
+if [ -z "$qube" ] || ! [[ "$mins" =~ ^[0-9]+$ ]]; then
+  echo "usage: netsvc-why QUBE [MINUTES]"; exit 2
+fi
+qvm-check --quiet "$qube" 2>/dev/null || { echo "no qube called $qube"; exit 2; }
+ip=$(qvm-prefs "$qube" ip 2>/dev/null)
+[ -n "$ip" ] && [ "$ip" != "-" ] || { echo "$qube has no address (it isn't behind sys-fw)"; exit 2; }
+for vm in sys-dns sys-fw; do
+  qvm-check --quiet --running "$vm" 2>/dev/null || { echo "$vm is not running"; exit 1; }
+done
+
+echo "netsvc-why $qube ($ip), the last $mins minutes"
+
+# sys-fw: connections dropped for this qube. "count destination proto/port".
+drops=$(qvm-run -p -u root sys-fw "bash -s -- $ip $mins" 2>&1 <<'EOF'
+ip=$1; mins=$2
+journalctl -k --no-pager --since "$mins minutes ago" 2>/dev/null | grep sysfw-contained |
+awk -v ip="$ip" '{
+  src = dst = dpt = proto = ""
+  for (i = 1; i <= NF; i++) { split($i, a, "="); if (a[1] == "SRC") src = a[2]; else if (a[1] == "DST") dst = a[2]; else if (a[1] == "DPT") dpt = a[2]; else if (a[1] == "PROTO") proto = a[2] }
+  if (src == ip) c[dst " " tolower(proto) "/" dpt]++
+} END { for (k in c) print c[k], k }' | sort -rn
+EOF
+)
+# Prefixed with x so it is never an empty word: an empty one would vanish from
+# the command line below and shift the agent flag into its place.
+b64=x$(printf '%s' "$drops" | base64 -w0)
+
+# NETSVC_WHY_FOR_AGENT=1 words the advice for a program running in the
+# qube (if you give it a way to ask, over qrexec), which can't change the list: it is told to ask the owner.
+agent=${NETSVC_WHY_FOR_AGENT:+1}
+qvm-run -p -u root sys-dns "bash -s -- $ip $qube $mins $b64 ${agent:-0}" 2>&1 <<'EOF'
+ip=$1; qube=$2; mins=$3; drops=$(printf '%s' "${4#x}" | base64 -d); agent=$5
+since=$(date -d "-$mins minutes" +%Y-%m-%dT%H:%M:%S)
+CLOG=/rw/dnslog/containment.log; QLOG=/rw/dnslog/queries.log
+read -r mapname template < <(awk -v ip="$ip" '$1 == ip { print $2, $3 }' /run/netsvc/clientmap)
+found=0
+
+# Is it contained, and what may it use?
+if [ -z "$mapname" ]; then
+  echo "! $qube's address is not in sys-dns's qube map, so it is treated as contained with an empty list:"
+  echo "  every lookup is refused. Restart netsvc-clientmap-pusher in dom0 (or wait for the next push)."
+  contained=1
+else
+  line=$(awk -v n="$mapname" -v t="$template" '$1 == n || $1 == t { print; exit }' /rw/config/netsvc/contained)
+  if [ -n "$line" ]; then
+    contained=1
+    echo "contained; its list: $(echo "$line" | cut -d' ' -f2-)"
+  else
+    contained=0
+    echo "$qube is open (not contained): containment can't be the cause."
+  fi
+fi
+
+if [ "$contained" = 1 ]; then
+  echo
+  echo "Refused by DNS (names not on its list), newest first:"
+  refused=$(awk -v ip="$ip" -v since="$since" '$2 == "unlisted" && $4 == ip && $1 >= since { c[$5]++; last[$5] = $1 }
+    END { for (k in c) print substr(last[k], 12), c[k], k }' "$CLOG" | sort -r)
+  if [ -n "$refused" ]; then
+    found=1
+    echo "$refused" | awk '{ printf "  %s  seen %2dx  %s\n", $1, $2, $3 }'
+    echo
+    if [ "$agent" = 1 ]; then
+      echo "  These names are not allowed for this qube. Only its owner can allow one: tell the owner which of"
+      echo "  them the task needs, and do not try to get around the block."
+    else
+      echo "  To allow the ones the page needs, add them to the qube's list in netsvc/containment.jinja:"
+      echo "    $(echo "$refused" | awk '{ printf "%s'"'"'%s'"'"'", (NR > 1 ? ", " : ""), $3 }')"
+      echo "  (\"name\" is that name only; \"*.name\" is its subdomains. Names that are Brave's updater,"
+      echo "  safe-browsing or similar background traffic usually aren't needed.)"
+    fi
+  else
+    echo "  none"
+  fi
+
+  echo
+  echo "Dropped by sys-fw (connections to an address nothing opened):"
+  if [ -n "$drops" ]; then
+    # Names refused to this qube, resolved now, to recognise their addresses.
+    owners=$(echo "$refused" | awk '{ print $3 }' | head -40 | while read -r n; do
+      for a in $(dig +short +time=2 +tries=1 A "$n" @10.137.0.53 2>/dev/null | grep -E '^[0-9.]+$'); do echo "$a $n"; done
+    done)
+    echo "$drops" | while read -r count dst port; do
+      known=$(awk -v ip="$ip" -v d="$dst" '$2 == "allow" && $4 == ip { n = split($6, a, ","); for (i = 1; i <= n; i++) if (a[i] == d) last = $5 } END { print last }' "$CLOG")
+      owner=$(echo "$owners" | awk -v d="$dst" '$1 == d { print $2; exit }')
+      if [ -n "$known" ]; then
+        printf '  %3dx  %-16s %-8s was opened for %s (the first-connection retry, or the pair had expired)\n' "$count" "$dst" "$port" "$known"
+      elif [ -n "$owner" ]; then
+        if [ "$agent" = 1 ]; then
+          printf '  %3dx  %-16s %-8s belongs to %s, which is not on the list (DNS refused it or answered from its cache)\n' "$count" "$dst" "$port" "$owner"
+        else
+          printf '  %3dx  %-16s %-8s belongs to %s, not on the list (DNS refused it or answered from its cache): add that name if the page needs it\n' "$count" "$dst" "$port" "$owner"
+        fi
+      else
+        printf '  %3dx  %-16s %-8s no allowed or refused name returned this address (a built-in address?)\n' "$count" "$dst" "$port"
+      fi
+    done
+    found=1
+  else
+    echo "  none"
+  fi
+fi
+
+echo
+echo "Blocked by the blocklist (not containment):"
+blocked=$(awk -v ip="$ip" -v since="$since" '$2 == "rpz" && $4 == ip && substr($1, 1, 19) >= since { c[$5 " " $8]++ } END { for (k in c) print c[k], k }' "$QLOG" | sort -rn | head -15)
+if [ -n "$blocked" ]; then
+  found=1
+  echo "$blocked" | awk '{ printf "  %3dx  %-50s %s\n", $1, $2, $3 }'
+else
+  echo "  none"
+fi
+
+if [ "$found" = 0 ]; then
+  echo
+  last=$(awk -v ip="$ip" '$2 == "query" && $4 == ip { t = $1 } END { print t }' "$QLOG")
+  echo "Nothing was refused, dropped or blocked for $qube in the last $mins minutes."
+  if [ -n "$last" ]; then
+    echo "Its last lookup reached sys-dns at ${last:0:19}. If that is before the failure, widen the window"
+    echo "(netsvc-why $qube 240); if it's after, the page failed for another reason (the site itself, TLS, a login)."
+  else
+    echo "sys-dns has no lookup from it at all in the logs: is it running, and behind sys-fw?"
+  fi
+fi
+EOF

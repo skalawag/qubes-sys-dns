@@ -1,0 +1,426 @@
+#!/usr/bin/python3
+"""sys-dns: read unbound's answers over dnstap and open sys-fw for contained
+qubes (containment).
+
+The policy (who is contained, which names each may use) is
+netsvc_policy.py, shared with the unbound module and netsvc.Allow.
+
+unbound sends every reply it gives a client (CLIENT_RESPONSE) to SOCKET as
+Frame Streams. For a contained qube (one listed in the policy, by name or by
+disposable template) whose question matches one of its names, each IPv4
+address in the answer (the first MAX_ADDRS) goes to sys-fw's netsvc.Allow as
+"client destination ttl name". When the policy or the qube map changes, it
+also sends "policy client pattern..." for each contained client, so sys-fw
+drops pairs that only a removed name had opened.
+
+A new connection to sys-fw is a new netsvc.Allow, which knows the pairs in
+the set but not their names, so it couldn't revoke them. dns-feed keeps a
+table of the pairs it sent that are still open (SysFw), and on every new
+connection replays them, then sends the policy lines: the new netsvc.Allow
+learns their names and at once revokes those no longer allowed, including
+a change made while sys-fw was unreachable. After a sys-fw restart (an empty
+set) the replay opens the tracked pairs again, each only until its original
+expiry, before the policy lines revoke any no longer allowed. Limits: pairs
+opened before dns-feed started (it has no table for them), and pairs with
+REPLAY_MIN seconds or less left, stay nameless and are only left to expire.
+A pair keeps its first MAX_NAMES names (netsvc_policy), as in netsvc.Allow.
+Pair lines that come while sys-fw is unreachable are queued (at most
+MAX_QUEUED; older ones are dropped, with a line in the journal) and sent
+once it is back, their TTL less the wait.
+Every decision for a contained qube is written to LOG:
+    2026-11-18T14:02:11 allow contain-test 10.137.0.30 example.com 23.192.228.80,23.192.228.84 ttl=300
+    2026-11-18T14:02:15 unlisted contain-test 10.137.0.30 qubes-os.org
+"""
+import collections
+import os
+import pwd
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import dns.message
+import dns.rdatatype
+
+sys.path.insert(0, "/usr/lib/netsvc")
+import netsvc_policy  # noqa: E402
+
+SOCKET = "/run/netsvc/dnstap.sock"
+LOG = "/rw/dnslog/containment.log"
+CONTENT_TYPE = b"protobuf:dnstap.Dnstap"
+CLIENT_RESPONSE = 6
+ACCEPT, START, STOP, READY, FINISH = 1, 2, 3, 4, 5
+MAX_ADDRS = 16
+RETRY = 5  # seconds between attempts to reach sys-fw
+MAX_QUEUED = 4096  # pair lines kept while sys-fw is unreachable
+# The table holds what netsvc.Allow would: at most MAX_PAIRS live pairs per
+# client, each opened for PAIR_MIN..PAIR_MAX seconds (netsvc_policy).
+MAX_TRACKED = 8192  # pairs in all, a backstop (32 clients at MAX_PAIRS)
+# A replayed pair line with r seconds left asks netsvc.Allow for
+# max(PAIR_MIN, r) seconds; netsvc.Allow leaves a pair alone while it has
+# more than half of that left. So a replay only teaches it the names, and
+# extends nothing, while r is well above PAIR_MIN / 2.
+REPLAY_MIN = netsvc_policy.PAIR_MIN // 2 + 60
+UNSURE = 10  # seconds: a revocation written this recently may not have
+             # arrived if the connection died
+
+
+class SysFw:
+    """One long-lived netsvc.Allow call to sys-fw, reopened if it dies.
+
+    The table mirrors netsvc.Allow's pairs: client -> {destination: [expiry,
+    names, revoked at, names capped]}, updated with netsvc.Allow's own rules
+    (add() and revalidate()) as each line is written. A new connection gets,
+    in order: the table's pairs with their time left (see REPLAY_MIN), the
+    queued pair lines, and policy_lines(). A write only reaches
+    qrexec-client-vm's pipe, so anything written to a connection that then
+    died may be lost; the replay covers pair lines, and pairs revoked in the
+    last UNSURE seconds are replayed too, so the new policy lines revoke them
+    again. Sending a pair or policy line twice does no harm. A replay is at
+    most MAX_TRACKED * netsvc_policy.MAX_NAMES lines."""
+
+    def __init__(self, policy_lines):
+        self.policy_lines = policy_lines
+        self.proc, self.next_try = None, 0.0
+        self.fresh = False  # connected, but the table and policy aren't sent yet
+        self.queue = collections.deque()  # (when queued, pair line)
+        self.table, self.size = {}, 0
+        self.dropped = 0
+        self.full = False
+        self.pruned = 0.0
+        self.lock = threading.Lock()
+
+    def send(self, lines):
+        """Pair lines: queued if sys-fw can't be reached now."""
+        with self.lock:
+            now = time.monotonic()
+            self.queue.extend((now, line) for line in lines)
+            self._trim()
+            self._flush()
+
+    def send_policy(self, lines):
+        """Policy lines: not queued; a new connection gets the policy as it
+        is then."""
+        with self.lock:
+            self._flush(lines)
+
+    def flush(self):
+        """Reconnect if needed and send what waits; called every few seconds,
+        so a policy change reaches sys-fw even with no DNS traffic."""
+        with self.lock:
+            self._flush()
+
+    def _trim(self):
+        excess = len(self.queue) - MAX_QUEUED
+        if excess > 0:
+            if not self.dropped:
+                print("sys-fw unreachable: queue full, dropping the oldest "
+                      "pair lines", flush=True)
+            for _ in range(excess):
+                self.queue.popleft()
+            self.dropped += excess
+
+    @staticmethod
+    def _aged(line, waited):
+        """A queued pair line with its TTL less the time it waited; None
+        once that is used up."""
+        fields = line.split()
+        try:
+            ttl = int(fields[2]) - int(waited)
+        except (ValueError, IndexError):
+            return line  # netsvc.Allow judges it
+        if ttl <= 0:
+            return None
+        return " ".join(fields[:2] + [str(ttl)] + fields[3:]) + "\n"
+
+    def _note_pair(self, line, now):
+        """netsvc.Allow's add(), on the table."""
+        fields = line.split()
+        if len(fields) < 4:
+            return
+        client, dest, ttl, name = fields[:4]
+        seconds = max(netsvc_policy.PAIR_MIN, min(int(ttl), netsvc_policy.PAIR_MAX))
+        pairs = self.table.setdefault(client, {})
+        held = pairs.get(dest)
+        if held is None or held[0] <= now or held[2] is not None:
+            # A new pair: netsvc.Allow refuses it past MAX_PAIRS live ones.
+            live = sum(1 for until, _, revoked, _ in pairs.values()
+                       if until > now and revoked is None)
+            if live >= netsvc_policy.MAX_PAIRS:
+                return
+            if held is None:
+                if self.size >= MAX_TRACKED and now - self.pruned >= 1:
+                    self._prune(now)
+                    pairs = self.table.setdefault(client, {})
+                if self.size >= MAX_TRACKED:
+                    self._evict()
+                self.size += 1
+            held = pairs[dest] = [0.0, set(), None, False]
+        if name not in held[1]:
+            if len(held[1]) < netsvc_policy.MAX_NAMES:
+                held[1].add(name)
+            elif not held[3]:
+                held[3] = True
+                print(f"{client} {dest}: more than {netsvc_policy.MAX_NAMES} names, the rest "
+                      "aren't remembered", flush=True)
+        if held[0] > now + seconds / 2:
+            return
+        held[0] = now + seconds
+
+    def _evict(self):
+        """Table full: drop the soonest-expiring pair of the client with the
+        most (of those, the one whose next pair expires soonest)."""
+        client = max((c for c in self.table if self.table[c]),
+                     key=lambda c: (len(self.table[c]),
+                                    -min(p[0] for p in self.table[c].values())))
+        pairs = self.table[client]
+        dest = min(pairs, key=lambda d: pairs[d][0])
+        del pairs[dest]
+        self.size -= 1
+        if not self.full:
+            self.full = True
+            print(f"pair table full ({MAX_TRACKED}): dropping {client}'s "
+                  "soonest-expiring pairs; they can't be replayed", flush=True)
+
+    def _note_policy(self, line, now):
+        """netsvc.Allow's revalidate(), on the table; the revoked pairs are
+        kept for UNSURE seconds in case the line never arrived."""
+        fields = line.split()
+        client, patterns = fields[1], fields[2:]
+        for held in self.table.get(client, {}).values():
+            if (held[2] is None
+                    and not any(netsvc_policy.matches(n, patterns) for n in held[1])):
+                held[2] = now
+
+    def _prune(self, now):
+        self.pruned = now
+        for client in list(self.table):
+            pairs = self.table[client]
+            for dest in [d for d, (until, _, revoked, _) in pairs.items()
+                         if until <= now
+                         or (revoked is not None and revoked <= now - UNSURE)]:
+                del pairs[dest]
+            if not pairs:
+                del self.table[client]
+        self.size = sum(len(pairs) for pairs in self.table.values())
+        if self.size < MAX_TRACKED:
+            self.full = False
+
+    def _replay(self, now):
+        return [f"{c} {d} {int(until - now)} {n}\n"
+                for c, pairs in self.table.items()
+                for d, (until, names, _, _) in pairs.items()
+                if until - now > REPLAY_MIN for n in sorted(names)]
+
+    def _connect(self):
+        if time.monotonic() < self.next_try:
+            return False
+        self.next_try = time.monotonic() + RETRY
+        try:
+            self.proc = subprocess.Popen(
+                ["qrexec-client-vm", "sys-fw", "netsvc.Allow"],
+                stdin=subprocess.PIPE, text=True)
+        except OSError as e:
+            print(f"could not start qrexec-client-vm: {e!r}", flush=True)
+            self.proc = None
+            return False
+        self.fresh = True
+        return True
+
+    def _flush(self, extra=()):
+        for attempt in (1, 2):
+            if self.proc is not None and self.proc.poll() is not None:
+                self.proc = None
+            if self.proc is None and not self._connect():
+                return
+            now = time.monotonic()
+            if now - self.pruned >= 1:  # this runs for every answer
+                self._prune(now)
+            pairs = [aged for aged in (self._aged(line, now - when)
+                                       for when, line in self.queue) if aged]
+            policy = list(extra)
+            replay, fresh = [], False
+            if self.fresh:
+                try:
+                    policy += self.policy_lines()
+                    replay, fresh = self._replay(now), True
+                except Exception as e:  # stays fresh: tried again next time
+                    print(f"policy lines failed: {e!r}", flush=True)
+            text = replay + pairs + policy
+            if text:
+                try:
+                    self.proc.stdin.write("".join(text))
+                    self.proc.stdin.flush()
+                except OSError:  # BrokenPipeError: netsvc.Allow is gone
+                    self.proc = None
+                    continue
+            self.queue.clear()
+            for line in pairs:
+                try:
+                    self._note_pair(line, now)
+                except ValueError:
+                    pass
+            for line in policy:
+                self._note_policy(line, now)
+            if fresh:
+                self.fresh = False
+            if self.dropped:
+                print(f"{self.dropped} pair line(s) were dropped while sys-fw "
+                      "was unreachable (re-learned on the next lookup)", flush=True)
+                self.dropped = 0
+            return
+
+
+def policy_lines():
+    """Each contained client's current patterns, as policy lines."""
+    lines = []
+    for client in netsvc_policy.clients.get():
+        patterns = netsvc_policy.patterns_for(client)
+        if patterns is not None:
+            lines.append(f"policy {client} {' '.join(patterns)}\n")
+    return lines
+
+
+sysfw = SysFw(policy_lines)
+log = open(LOG, "a", buffering=1)
+
+
+def handle(response_wire, client):
+    patterns = netsvc_policy.patterns_for(client)
+    if patterns is None:
+        return  # open qube
+    name = (netsvc_policy.identify(client) or ("?",))[0]
+    try:
+        msg = dns.message.from_wire(response_wire)
+    except Exception:
+        return
+    if not msg.question:
+        return
+    qname = msg.question[0].name.to_text(omit_final_dot=True).lower()
+    when = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if not netsvc_policy.matches(qname, patterns):
+        log.write(f"{when} unlisted {name} {client} {qname}\n")
+        return
+    addrs, ttl = [], None
+    for rrset in msg.answer:
+        if rrset.rdtype == dns.rdatatype.A:
+            addrs += [r.address for r in rrset]
+            ttl = rrset.ttl if ttl is None else min(ttl, rrset.ttl)
+    if len(addrs) > MAX_ADDRS:
+        log.write(f"{when} truncated {name} {client} {qname} {len(addrs)} addresses\n")
+        addrs = addrs[:MAX_ADDRS]
+    if addrs:
+        sysfw.send([f"{client} {a} {ttl} {qname}\n" for a in addrs])
+        log.write(f"{when} allow {name} {client} {qname} {','.join(addrs)} ttl={ttl}\n")
+
+
+def watch_policy():
+    """When the policy or the map changes, have sys-fw revoke what the new
+    policy no longer allows. Also once at the start. In between, reconnect
+    to sys-fw if the connection died."""
+    seen = None
+    while True:
+        try:
+            stamp = (netsvc_policy.rules.signature(), netsvc_policy.clients.signature())
+            if stamp != seen:
+                sysfw.send_policy(policy_lines())
+                seen = stamp  # only now: a failure above is retried
+            else:
+                sysfw.flush()
+        except Exception as e:
+            print(f"policy push failed: {e!r}", flush=True)
+        time.sleep(2)
+
+
+# Minimal protobuf reading: just the dnstap fields used here.
+def fields(buf):
+    i = 0
+    while i < len(buf):
+        key, i = varint(buf, i)
+        number, kind = key >> 3, key & 7
+        if kind == 0:
+            value, i = varint(buf, i)
+        elif kind == 2:
+            length, i = varint(buf, i)
+            value, i = buf[i:i + length], i + length
+        elif kind == 1:
+            value, i = buf[i:i + 8], i + 8
+        elif kind == 5:
+            value, i = buf[i:i + 4], i + 4
+        else:
+            return
+        yield number, value
+
+
+def varint(buf, i):
+    result = shift = 0
+    while True:
+        b = buf[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        if b < 0x80:
+            return result, i
+        shift += 7
+
+
+def dnstap_frame(frame):
+    top = dict(fields(frame))  # Dnstap: 14 = message
+    if 14 not in top:
+        return
+    m = dict(fields(top[14]))  # Message: 1 type, 4 query_address, 14 response_message
+    if m.get(1) == CLIENT_RESPONSE and len(m.get(4, b"")) == 4 and 14 in m:
+        handle(m[14], socket.inet_ntoa(m[4]))
+
+
+# Frame Streams, bidirectional: READY -> ACCEPT, START, data..., STOP -> FINISH.
+def read_exact(conn, n):
+    data = b""
+    while len(data) < n:
+        chunk = conn.recv(n - len(data))
+        if not chunk:
+            raise EOFError
+        data += chunk
+    return data
+
+
+def control(kind, content_type=True):
+    body = struct.pack(">I", kind)
+    if content_type:
+        body += struct.pack(">II", 1, len(CONTENT_TYPE)) + CONTENT_TYPE
+    return struct.pack(">II", 0, len(body)) + body
+
+
+def serve(conn):
+    while True:
+        length = struct.unpack(">I", read_exact(conn, 4))[0]
+        if length:
+            dnstap_frame(read_exact(conn, length))
+            continue
+        body = read_exact(conn, struct.unpack(">I", read_exact(conn, 4))[0])
+        kind = struct.unpack(">I", body[:4])[0]
+        if kind == READY:
+            conn.sendall(control(ACCEPT))
+        elif kind == STOP:
+            conn.sendall(control(FINISH, content_type=False))
+            return
+
+
+os.makedirs(os.path.dirname(SOCKET), exist_ok=True)
+if os.path.exists(SOCKET):
+    os.unlink(SOCKET)
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(SOCKET)
+unbound = pwd.getpwnam("unbound")
+os.chown(SOCKET, unbound.pw_uid, unbound.pw_gid)
+server.listen(4)
+threading.Thread(target=watch_policy, daemon=True).start()
+while True:
+    conn, _ = server.accept()
+    try:
+        serve(conn)
+    except (EOFError, ConnectionError):
+        pass
+    finally:
+        conn.close()

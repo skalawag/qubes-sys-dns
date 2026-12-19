@@ -1,0 +1,10 @@
+---
+# salt-lint's settings (lint.sh runs it). Anything it finds that isn't
+# ignored here is new.
+rules:
+  # Long lines: a shell test, a Jinja expression and a TOML line that are
+  # clearer whole than broken up.
+  204:
+    ignore: |
+      salt/netsvc/disposables.sls
+      salt/netsvc/sys-dns.sls

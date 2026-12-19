@@ -1,0 +1,52 @@
+#!/bin/sh
+# sys-fw: load our rules (/rw/config/sys-fw.nft), failing closed. Run at boot
+# by netsvc-fw-rules.service (netsvc.template), before any client can send;
+# also by rc.local if the rules aren't in, and by deploy.sh to reload them.
+#
+# At boot, and whenever a failsafe table is already there: first a table that
+# drops everything sys-fw would forward, IPv4 and IPv6, then the rules, and
+# the failsafe goes only once they're in. If the rules don't load, sys-fw
+# forwards nothing until the file is fixed and this runs again. The failsafe
+# hooks only forward: sys-fw's own traffic (its uplink, its own DNS) and
+# qrexec (vchan, not IP) are untouched.
+#
+# A reload of rules that are already in, with no failsafe, skips it: nft -f
+# is one transaction, so a file that doesn't load leaves the old rules as
+# they were, and the clients' connections aren't cut.
+set -u
+rules=/rw/config/sys-fw.nft
+say() { logger -t netsvc -p "daemon.$1" "netsvc-fw-load: $2"; echo "netsvc-fw-load: $2" >&2; }
+
+has() { nft list table "$@" >/dev/null 2>&1; }
+if has ip sysfw && ! has inet netsvc-failsafe; then
+  nft -f "$rules" || { say err "$rules didn't load; the rules already in stay"; exit 1; }
+else
+  # Priority filter - 20: before our sysfw chains (filter - 10) and Qubes'
+  # (filter). A drop in any chain is final anyway.
+  nft -f - <<'NFT' || say crit "couldn't load the failsafe table; loading the rules without it"
+table inet netsvc-failsafe
+delete table inet netsvc-failsafe
+table inet netsvc-failsafe {
+  chain forward {
+    type filter hook forward priority filter - 20; policy drop;
+    counter
+  }
+}
+NFT
+  if ! nft -f "$rules"; then
+    say crit "$rules didn't load: sys-fw forwards nothing (table inet netsvc-failsafe) until it does; fix it and run /usr/libexec/netsvc-fw-load"
+    exit 1
+  fi
+  if has inet netsvc-failsafe && ! nft delete table inet netsvc-failsafe; then
+    say crit "rules loaded, but the failsafe table didn't go: sys-fw forwards nothing"
+    exit 1
+  fi
+fi
+# Loading the rules empties the set of open clients: rebuild it. Before the
+# ip -> qube map has arrived (at boot) this does nothing, and every client is
+# contained until it comes.
+if ! /usr/libexec/netsvc-fw-sync; then
+  say err "rules loaded, but netsvc-fw-sync failed: every client is contained"
+  exit 1
+fi
+say info "rules loaded from $rules"

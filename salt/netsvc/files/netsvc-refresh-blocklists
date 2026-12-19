@@ -1,0 +1,10 @@
+#!/bin/sh
+# dom0: fetch every blocklist in /etc/netsvc/blocklists ("name url" lines,
+# written by Salt from blocklists.jinja) and install it in sys-dns. Run by
+# netsvc-blocklists.timer every 8 hours, and by netsvc.blocklists.
+# Managed by Salt (netsvc.dom0).
+status=0
+while read -r name url; do
+  /usr/local/libexec/netsvc-fetch-blocklist "$name" "$url" || status=1
+done < /etc/netsvc/blocklists
+exit $status

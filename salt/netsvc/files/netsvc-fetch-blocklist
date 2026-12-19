@@ -1,0 +1,8 @@
+#!/bin/sh
+# dom0: fetch one blocklist in a fresh disposable and pipe it straight into
+# sys-dns, which checks and installs it. dom0 neither stores nor parses it.
+# Run by netsvc-refresh-blocklists:  netsvc-fetch-blocklist NAME URL
+set -eu
+name=$1 url=$2
+qvm-run -p --dispvm=netsvc-dvm "curl -fsS --max-time 300 '$url'" </dev/null |
+  qvm-run -p -u root sys-dns "/usr/libexec/dns-install-rpz '$name'"

@@ -1,0 +1,196 @@
+#!/bin/sh
+# sys-dns: read an RPZ zone on stdin, check it, install it as
+# /rw/config/unbound.d/rpz/NAME.zone, and reload it in unbound (restarting
+# unbound only if the reload fails). Called from dom0 (netsvc-fetch-blocklist).
+# A list that fails the checks, or that unbound won't load, leaves the old
+# one in place.
+set -eu
+name=$1
+case $name in *[!a-z0-9-]*|'') echo "bad list name: $name" >&2; exit 1 ;; esac
+dir=/rw/config/unbound.d/rpz
+live=$dir/$name.zone
+old=$dir/$name.zone.old
+mkdir -p "$dir"
+# One run per list at a time, from reading the list to unbound loading it,
+# so two runs can't swap each other's checked file. Each reads into its own
+# temporary file, removed however the run ends.
+exec 9>"$dir/$name.lock"
+flock -w 900 9 || { echo "$name: another install is still running" >&2; exit 1; }
+new=$(mktemp "$dir/.$name.XXXXXX")
+trap 'rm -f "$new"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$new"
+# mktemp makes it 0600; unbound reads it as its own user.
+chmod 0644 "$new"
+reject() { echo "$name: rejected, $*" >&2; exit 1; }
+# Every record has to be one a blocklist needs: the zone's SOA and NS, and
+# policy records `NAME [TTL] [IN] CNAME TARGET` whose TARGET is . (NXDOMAIN),
+# *. (NODATA), rpz-passthru. or rpz-drop. Anything else (an A record, a
+# CNAME to a real name) unbound would serve as the answer, and for a name a
+# contained qube is allowed, dns-feed would have sys-fw open its address.
+# NAME is a relative DNS name, with no RPZ trigger labels (rpz-ip,
+# rpz-client-ip, ...): only plain names are blocked. Comments, blank lines
+# and $TTL are fine; not $ORIGIN, $INCLUDE or other directives. Prints
+# "ENTRIES BAD SOA" on stdout, and the first few bad lines (printable ASCII,
+# cut) on stderr.
+counts=$(LC_ALL=C awk -v zone="$name.rpz" '
+function bad(why,  s) {
+  nbad++
+  if (nbad > 5) return
+  s = $0; gsub(/[^ -~]/, "?", s)
+  printf "  line %d (%s): %.100s\n", NR, why, s > "/dev/stderr"
+}
+# A TTL: digits, or digits with units (1h30m, 1w), at most 2147483647
+# seconds (RFC 2181), so unbound reads every one we accept.
+function secs(t,  v, m, u) {
+  if (t ~ /^[0-9]+$/) return length(t) > 10 ? -1 : t + 0
+  if (t !~ /^([0-9]+[smhdwSMHDW])+$/) return -1
+  v = 0
+  while (match(t, /^[0-9]+[smhdwSMHDW]/)) {
+    m = substr(t, 1, RLENGTH - 1); u = tolower(substr(t, RLENGTH, 1))
+    if (length(m) > 10) return -1
+    v += m * (u == "s" ? 1 : u == "m" ? 60 : u == "h" ? 3600 : u == "d" ? 86400 : 604800)
+    t = substr(t, RLENGTH + 1)
+  }
+  return v
+}
+function ttl(t,  v) { v = secs(t); return v >= 0 && v <= 2147483647 }
+# A DNS name: labels of 1-63 letters, digits, - or _, at most 253 in all.
+# A relative name counts the zone after it. An owner (soa 0) is relative,
+# may start with a * label and has no trigger labels; an SOA name (soa 1)
+# may be absolute.
+function okname(s, soa,  t, l, n, i, abs) {
+  if (s == "@") return 1
+  t = s; abs = soa && sub(/\.$/, "", t)
+  if (t == "" || length(t) > 253 - (abs ? 0 : length(zone) + 1)) return 0
+  n = split(t, l, ".")
+  for (i = 1; i <= n; i++) {
+    if (l[i] == "*" && i == 1 && n > 1 && !soa) continue
+    if (l[i] !~ /^[A-Za-z0-9_-]+$/ || length(l[i]) > 63) return 0
+    if (!soa && tolower(l[i]) ~ /^rpz-(ip|nsip|nsdname|client-ip)$/) return 0
+  }
+  return 1
+}
+# The SOA data: MNAME RNAME, the serial (a 32-bit number, digits only) and
+# four TTLs, at most one ( ) group.
+function soatok(tok) {
+  if (tok == "(") { if (depth || closed) return 0; depth = 1; return 1 }
+  if (tok == ")") { if (!depth) return 0; depth = 0; closed = 1; return 1 }
+  if (closed) return 0
+  sf[++ns] = tok
+  return 1
+}
+function soadata(i0,  i) {
+  for (i = i0; i <= n; i++) if (!soatok(f[i])) { insoa = depth = 0; return 0 }
+  if (depth) return 1
+  insoa = 0
+  if (ns != 7 || !okname(sf[1], 1) || !okname(sf[2], 1)) return 0
+  if (sf[3] !~ /^[0-9]+$/ || length(sf[3]) > 10 || sf[3] + 0 > 4294967295) return 0
+  for (i = 4; i <= 7; i++) if (!ttl(sf[i])) return 0
+  return 1
+}
+{
+  if ($0 ~ /[^\t -~]/) { bad("not printable ASCII"); next }
+  if ($0 ~ /["\\]/) { bad("quote or backslash"); next }
+  line = $0; sub(/;.*/, "", line)
+  gsub(/\(/, " ( ", line); gsub(/\)/, " ) ", line)
+  n = split(line, f)
+  if (insoa) { if (!soadata(1)) bad("SOA"); next }
+  if (n == 0) next
+  if (f[1] ~ /^\$/) {
+    if (n == 2 && f[1] == "$TTL" && ttl(f[2])) next
+    bad("directive"); next
+  }
+  i = 1
+  # A line starting with a blank has the owner of the line before: only
+  # for the apex NS after the SOA.
+  if (line ~ /^[ \t]/) inherit = 1
+  else {
+    inherit = 0; owner = f[i++]
+    if (!okname(owner, 0)) { bad("owner"); next }
+  }
+  # [TTL] [IN], in either order.
+  sawttl = sawclass = 0
+  for (k = 0; k < 2 && i <= n; k++) {
+    if (ttl(f[i]) && !sawttl) { sawttl = 1; i++ }
+    else if (toupper(f[i]) == "IN" && !sawclass) { sawclass = 1; i++ }
+  }
+  type = toupper(f[i++])
+  if (inherit && type != "NS") { bad("no owner"); next }
+  if (line ~ /[()]/ && type != "SOA") { bad("parenthesis"); next }
+  if (type == "SOA") {
+    if (owner != "@" || inherit) { bad("SOA not at the apex"); next }
+    if (++soa > 1) { bad("second SOA"); next }
+    insoa = 1; depth = closed = ns = 0
+    if (!soadata(i)) bad("SOA")
+  } else if (type == "NS") {
+    if (owner != "@") { bad("NS not at the apex"); next }
+    if (n - i + 1 != 1 || !okname(f[i], 1)) { bad("NS"); next }
+  } else if (type == "CNAME") {
+    t = f[i]
+    if (owner == "@" || n - i + 1 != 1 ||
+        (t != "." && t != "*." && t != "rpz-passthru." && t != "rpz-drop.")) {
+      bad("CNAME not a policy"); next
+    }
+    entries++
+  } else if (type == "") {
+    bad("no type")
+  } else {
+    bad("type " type)
+  }
+}
+END {
+  if (insoa) { nbad++; print "  (SOA not closed)" > "/dev/stderr" }
+  print entries + 0, nbad + 0, soa + 0
+}' "$new") || counts=
+# Fail closed: exactly three counts, each digits only.
+set -f
+# shellcheck disable=SC2086 # split into words
+set -- $counts
+set +f
+[ $# -eq 3 ] || reject "the check gave no counts"
+for c; do case $c in ''|*[!0-9]*) reject "the check gave no counts" ;; esac; done
+entries=$1 bad=$2 soa=$3
+[ "$bad" -eq 0 ] || reject "$bad lines are not blocklist records"
+if [ "$soa" -ne 1 ] || [ "$entries" -lt 1000 ]; then
+  reject "($entries entries, or no SOA)"
+fi
+# Install it, keeping the old zone (a hard link) until unbound has loaded
+# the new one: by a reload, else a restart (which also starts an unbound
+# that wasn't running). If neither works, the old zone goes back and unbound
+# is restarted on it if it isn't up, so a failed install never leaves
+# unbound down.
+loaded() {
+  i=0
+  until unbound-control auth_zone_reload "$name.rpz." >/dev/null 2>&1; do
+    i=$((i + 1)); [ "$i" -le "$1" ] || return 1; sleep 1
+  done
+}
+running() { systemctl is-active --quiet unbound; }
+if running; then was=running; else was=stopped; fi
+if [ -f "$live" ]; then ln -f "$live" "$old"; else rm -f "$old"; fi
+mv -f "$new" "$live"
+if loaded 0; then how=reloaded
+elif systemctl restart unbound && loaded 10; then
+  if [ "$was" = running ]; then how=restarted; else how="unbound started"; fi
+else
+  if [ -f "$old" ]; then mv -f "$old" "$live"
+  else
+    # As sys-dns.sls leaves it before the first list.
+    printf '%s\n' '$TTL 3600' \
+      '@ SOA localhost. root.localhost. 1 28800 3600 259200 3600' \
+      '  NS  localhost.' > "$live"
+  fi
+  if ! { running && loaded 0; }; then
+    systemctl restart unbound || true
+    loaded 10 || true
+  fi
+  if [ "$was" = running ]; then why="unbound would not load it"
+  else why="unbound isn't running and didn't start with it"; fi
+  if running && loaded 0; then now="unbound is running on that"
+  else now="unbound is NOT running (see journalctl -u unbound)"; fi
+  echo "$name: rejected, $why; the previous zone (or an empty one) is back and $now" >&2
+  exit 1
+fi
+rm -f "$old"
+echo "$name: installed, $entries entries ($how)"

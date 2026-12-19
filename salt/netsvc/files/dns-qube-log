@@ -1,0 +1,72 @@
+#!/usr/bin/python3
+"""Follow unbound's query log and write it out with qube names.
+
+unbound logs the client's address; only dom0 knows which qube has it. dom0
+pushes that map to /run/netsvc/clientmap (netsvc-clientmap-pusher), and this
+re-reads the file whenever it changes. At boot, netsvc-fetch-clientmap
+fetches it; until then qubes are logged as "?".
+
+Writes one line per query, reply or RPZ action to LOG:
+    2026-11-18T10:57:27-05:00 query work 10.137.0.23 example.com. A IN
+    2026-11-18T11:43:43-05:00 rpz work 10.137.0.23 google-analytics.com. A IN [hagezi-pro] rpz-nxdomain
+LOG is rotated at ROTATE_BYTES, keeping KEEP old files (LOG.1 is newest).
+"""
+import os
+import re
+import subprocess
+
+LOG = "/rw/dnslog/queries.log"
+ROTATE_BYTES = 50 * 1024 * 1024
+KEEP = 4
+MAP = "/run/netsvc/clientmap"
+LINE = re.compile(r"^(\S+) .*\] (query|reply): (\d+\.\d+\.\d+\.\d+) (.*)$")
+RPZ = re.compile(r"^(\S+) .*\] info: rpz: applied (\[\S+\]) \S+ (\S+) "
+                 r"(\d+\.\d+\.\d+\.\d+)@\d+ (.*)$")
+LOCAL = {"127.0.0.1": "sys-dns"}
+
+names, map_mtime = {}, None
+
+
+def load_map():
+    global names, map_mtime
+    try:
+        mtime = os.stat(MAP).st_mtime
+    except FileNotFoundError:
+        return
+    if mtime != map_mtime:
+        map_mtime = mtime
+        with open(MAP) as f:
+            names = {p[0]: p[1] for p in (line.split() for line in f) if len(p) >= 2}
+
+
+def name_of(ip):
+    load_map()
+    return LOCAL.get(ip) or names.get(ip, "?")
+
+
+def open_log():
+    if os.path.exists(LOG) and os.path.getsize(LOG) >= ROTATE_BYTES:
+        for i in range(KEEP, 0, -1):
+            older = f"{LOG}.{i - 1}" if i > 1 else LOG
+            if os.path.exists(older):
+                os.replace(older, f"{LOG}.{i}")
+    return open(LOG, "a", buffering=1)
+
+
+journal = subprocess.Popen(
+    ["journalctl", "-f", "-n", "0", "-o", "short-iso", "-u", "unbound"],
+    stdout=subprocess.PIPE, text=True)
+log = open_log()
+for count, line in enumerate(journal.stdout):
+    m = LINE.match(line)
+    if m:
+        when, kind, ip, rest = m.groups()
+        log.write(f"{when} {kind} {name_of(ip)} {ip} {rest}\n")
+    else:
+        m = RPZ.match(line)
+        if m:
+            when, zone, action, ip, rest = m.groups()
+            log.write(f"{when} rpz {name_of(ip)} {ip} {rest} {zone} {action}\n")
+    if count % 1000 == 999 and log.tell() >= ROTATE_BYTES:
+        log.close()
+        log = open_log()
